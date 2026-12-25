@@ -287,32 +287,202 @@ export function createWorkerApp(options: CreateWorkerAppOptions = {}) {
     });
   });
 
-  // 5. Authorized repositories (auth required)
-  app.get('/api/github/repos', async (c) => {
-    const auth = await requireSession(c);
-    if ('error' in auth) return auth.error;
-
-    const repositories = await listAuthorizedRepositoriesForUser(
-      c.env.DB!,
-      auth.session.userId
-    );
-    return c.json({ repositories });
+  // Helpers for GitHub App JWT -> installation access token (works with both PKCS#1 & PKCS#8 keys)
+function b64Url(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function derLen(len: number): Uint8Array {
+  if (len < 0x80) return new Uint8Array([len]);
+  const bytes: number[] = [];
+  let n = len;
+  while (n > 0) { bytes.unshift(n & 0xff); n >>= 8; }
+  return new Uint8Array([0x80 | bytes.length, ...bytes]);
+}
+function derWrap(tag: number, body: Uint8Array): Uint8Array {
+  const l = derLen(body.length);
+  const out = new Uint8Array(1 + l.length + body.length);
+  out[0] = tag;
+  out.set(l, 1);
+  out.set(body, 1 + l.length);
+  return out;
+}
+function pkcs1ToPkcs8(pkcs1: Uint8Array): Uint8Array {
+  const version = new Uint8Array([0x02, 0x01, 0x00]);
+  const algId = new Uint8Array([0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00]);
+  const oct = derWrap(0x04, pkcs1);
+  const total = new Uint8Array(version.length + algId.length + oct.length);
+  total.set(version, 0);
+  total.set(algId, version.length);
+  total.set(oct, version.length + algId.length);
+  return derWrap(0x30, total);
+}
+function utf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+async function getInstallationToken(env: WorkerEnv, accountLogin: string): Promise<string> {
+  const appId = env.GITHUB_APP_ID?.trim();
+  const rawPem = env.GITHUB_APP_PRIVATE_KEY?.replace(/\\n/g, '\n').trim();
+  if (!appId || !rawPem) throw new Error('GitHub App credentials are missing on the Worker.');
+  const isPkcs1 = rawPem.includes('BEGIN RSA PRIVATE KEY');
+  const cleanB64 = rawPem.replace(/-----BEGIN[^-]+-----|-----END[^-]+-----|\s+/g, '');
+  const rawBytes = Uint8Array.from(atob(cleanB64), (ch) => ch.charCodeAt(0));
+  const pkcs8 = isPkcs1 ? pkcs1ToPkcs8(rawBytes) : rawBytes;
+  const key = await crypto.subtle.importKey('pkcs8', pkcs8, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
+  const now = Math.floor(Date.now() / 1000);
+  const enc = new TextEncoder();
+  const header = b64Url(enc.encode(JSON.stringify({ alg: 'RS256', typ: 'JWT' })));
+  const payload = b64Url(enc.encode(JSON.stringify({ iat: now - 60, exp: now + 540, iss: appId })));
+  const sig = new Uint8Array(await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, enc.encode(`${header}.${payload}`)));
+  const jwt = `${header}.${payload}.${b64Url(sig)}`;
+  const instRes = await fetch('https://api.github.com/app/installations?per_page=100', {
+    headers: { Authorization: `Bearer ${jwt}`, Accept: 'application/vnd.github+json', 'User-Agent': 'chatgpt-code-to-cloud' },
   });
-
-  // 6. Branch listing placeholder (auth required; live GitHub API call in backend deployment)
-  app.get('/api/github/repos/:owner/:repo/branches', async (c) => {
-    const auth = await requireSession(c);
-    if ('error' in auth) return auth.error;
-
-    return c.json(
-      {
-        error: 'GITHUB_API_NOT_BOUND',
-        message:
-          'Live GitHub branch fetching requires deploying this Worker with a GitHub App installation token exchanger.',
-      },
-      501
-    );
+  if (!instRes.ok) throw new Error(`Failed to list GitHub App installations (HTTP ${instRes.status}).`);
+  const installs = (await instRes.json()) as Array<{ id: number; account?: { login?: string } }>;
+  const match = installs.find((i) => i.account?.login?.toLowerCase() === accountLogin.toLowerCase());
+  if (!match) throw new Error(`GitHub App is not installed on "${accountLogin}".`);
+  const tokRes = await fetch(`https://api.github.com/app/installations/${match.id}/access_tokens`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${jwt}`, Accept: 'application/vnd.github+json', 'User-Agent': 'chatgpt-code-to-cloud' },
   });
+  if (!tokRes.ok) throw new Error(`Failed to mint installation token (HTTP ${tokRes.status}).`);
+  const tokData = (await tokRes.json()) as { token?: string };
+  if (!tokData.token) throw new Error('Installation token missing in GitHub response.');
+  return tokData.token;
+}
+
+// 5. Authorized repositories (live GitHub App API)
+app.get('/api/github/repos', async (c) => {
+  const auth = await requireSession(c);
+  if ('error' in auth) return auth.error;
+  try {
+    const token = await getInstallationToken(c.env, auth.session.login);
+    const ghRes = await fetch('https://api.github.com/installation/repositories?per_page=100', {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'User-Agent': 'chatgpt-code-to-cloud' },
+    });
+    if (!ghRes.ok) {
+      return c.json({ error: 'GITHUB_API_ERROR', message: `GitHub returned HTTP ${ghRes.status}.` }, 502);
+    }
+    const data = (await ghRes.json()) as {
+      repositories: Array<{ id: number; name: string; full_name: string; default_branch: string; private: boolean; owner: { login: string }; permissions?: { pull: boolean; push: boolean } }>;
+    };
+    return c.json({
+      repositories: (data.repositories ?? []).map((r) => ({
+        id: r.id,
+        owner: r.owner.login,
+        name: r.name,
+        fullName: r.full_name,
+        defaultBranch: r.default_branch,
+        private: r.private,
+        permissions: r.permissions,
+      })),
+    });
+  } catch (err) {
+    return c.json({ error: 'GITHUB_TOKEN_ERROR', message: err instanceof Error ? err.message : 'GitHub error.' }, 502);
+  }
+});
+
+// 6. Branch listing (live GitHub App API)
+app.get('/api/github/repos/:owner/:repo/branches', async (c) => {
+  const auth = await requireSession(c);
+  if ('error' in auth) return auth.error;
+  const owner = encodeURIComponent(c.req.param('owner'));
+  const repo = encodeURIComponent(c.req.param('repo'));
+  try {
+    const token = await getInstallationToken(c.env, auth.session.login);
+    const ghHeaders = { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'User-Agent': 'chatgpt-code-to-cloud' };
+    const [repoRes, brRes] = await Promise.all([
+      fetch(`https://api.github.com/repos/${owner}/${repo}`, { headers: ghHeaders }),
+      fetch(`https://api.github.com/repos/${owner}/${repo}/branches?per_page=100`, { headers: ghHeaders }),
+    ]);
+    if (!brRes.ok) {
+      return c.json({ error: 'GITHUB_API_ERROR', message: `GitHub returned HTTP ${brRes.status}.` }, 502);
+    }
+    const repoData = repoRes.ok ? ((await repoRes.json()) as { default_branch?: string }) : {};
+    const defaultBranch = repoData.default_branch ?? 'main';
+    const rawBranches = (await brRes.json()) as Array<{ name: string; commit: { sha: string }; protected: boolean }>;
+    return c.json({
+      branches: rawBranches.map((b) => ({
+        name: b.name,
+        sha: b.commit.sha,
+        isDefault: b.name === defaultBranch,
+        protected: Boolean(b.protected),
+      })),
+    });
+  } catch (err) {
+    return c.json({ error: 'GITHUB_TOKEN_ERROR', message: err instanceof Error ? err.message : 'GitHub error.' }, 502);
+  }
+});
+
+// 6b. Push approved changes directly to GitHub (live GitHub Contents API)
+app.post('/api/github/commit', async (c) => {
+  const auth = await requireSession(c);
+  if ('error' in auth) return auth.error;
+  const body = (await c.req.json().catch(() => null)) as {
+    repository?: string; branch?: string; bundleId?: string; projectName?: string;
+    explicitUserConfirmed?: boolean; commitMessage?: string;
+    files?: Array<{ path: string; operation: string; preparedContent?: string }>;
+  } | null;
+  if (!body?.repository || !body.branch || !body.bundleId || !body.explicitUserConfirmed || !Array.isArray(body.files)) {
+    return c.json({ ok: false, errorCode: 'INVALID_REQUEST', errorMessage: 'Missing required commit fields or confirmation.' }, 400);
+  }
+  const [owner, repo] = body.repository.split('/');
+  if (!owner || !repo) {
+    return c.json({ ok: false, errorCode: 'INVALID_REPO', errorMessage: 'Repository must be owner/repo.' }, 400);
+  }
+  const commitMessage = body.commitMessage?.trim() || `CBP Bridge: ${body.projectName ?? body.bundleId}`;
+  try {
+    const token = await getInstallationToken(c.env, auth.session.login);
+    const ghHeaders = { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json', 'User-Agent': 'chatgpt-code-to-cloud' };
+    const fileResults: Array<{ path: string; operation: string; status: string; sha?: string; commitUrl?: string; message: string }> = [];
+    let lastCommitSha: string | undefined;
+    let lastCommitUrl: string | undefined;
+    for (const file of body.files) {
+      const encodedPath = file.path.split('/').map(encodeURIComponent).join('/');
+      const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodedPath}`;
+      const getRes = await fetch(`${url}?ref=${encodeURIComponent(body.branch)}`, { headers: ghHeaders });
+      const existing = getRes.ok ? ((await getRes.json()) as { sha?: string }) : null;
+      if (file.operation === 'DELETE') {
+        if (!existing?.sha) {
+          fileResults.push({ path: file.path, operation: file.operation, status: 'SKIPPED', message: 'File not found on branch.' });
+          continue;
+        }
+        const delRes = await fetch(url, { method: 'DELETE', headers: ghHeaders, body: JSON.stringify({ message: commitMessage, sha: existing.sha, branch: body.branch }) });
+        const delData = (await delRes.json().catch(() => ({}))) as { commit?: { sha?: string; html_url?: string }; message?: string };
+        if (!delRes.ok) {
+          fileResults.push({ path: file.path, operation: file.operation, status: 'FAILED', message: delData.message ?? `HTTP ${delRes.status}` });
+          continue;
+        }
+        lastCommitSha = delData.commit?.sha; lastCommitUrl = delData.commit?.html_url;
+        fileResults.push({ path: file.path, operation: file.operation, status: 'SUCCESS', commitUrl: lastCommitUrl, message: 'Deleted from GitHub.' });
+      } else {
+        if (typeof file.preparedContent !== 'string') {
+          fileResults.push({ path: file.path, operation: file.operation, status: 'FAILED', message: 'Missing prepared content.' });
+          continue;
+        }
+        const payload: Record<string, string> = { message: commitMessage, content: utf8ToBase64(file.preparedContent), branch: body.branch };
+        if (existing?.sha) payload.sha = existing.sha;
+        const putRes = await fetch(url, { method: 'PUT', headers: ghHeaders, body: JSON.stringify(payload) });
+        const putData = (await putRes.json().catch(() => ({}))) as { content?: { sha?: string }; commit?: { sha?: string; html_url?: string }; message?: string };
+        if (!putRes.ok) {
+          fileResults.push({ path: file.path, operation: file.operation, status: 'FAILED', message: putData.message ?? `HTTP ${putRes.status}` });
+          continue;
+        }
+        lastCommitSha = putData.commit?.sha; lastCommitUrl = putData.commit?.html_url;
+        fileResults.push({ path: file.path, operation: file.operation, status: 'SUCCESS', sha: putData.content?.sha, commitUrl: lastCommitUrl, message: existing?.sha ? 'Updated on GitHub.' : 'Created on GitHub.' });
+      }
+    }
+    const ok = fileResults.every((r) => r.status === 'SUCCESS' || r.status === 'SKIPPED');
+    return c.json({ ok, repository: body.repository, branch: body.branch, bundleId: body.bundleId, commitSha: lastCommitSha, commitUrl: lastCommitUrl, commitMessage, fileResults });
+  } catch (err) {
+    return c.json({ ok: false, repository: body.repository, branch: body.branch, bundleId: body.bundleId, commitMessage, fileResults: [], errorCode: 'COMMIT_FAILED', errorMessage: err instanceof Error ? err.message : 'GitHub commit failed.' }, 502);
+  }
+});
 
   // 7. CBP package validation (reuses Phase 2 parser & validator!)
   app.post('/api/cbp/validate', async (c) => {

@@ -133,8 +133,16 @@ export default function App() {
   const [githubError, setGithubError] = useState<string | null>(null);
   const [activityLog, setActivityLog] = useState<ActivityEntry[]>([]);
   useEffect(() => {
-  void githubService.getAuthStatus().then((status) => {
+  void githubService.getAuthStatus().then(async (status) => {
     setAuthStatus(status);
+    if (status.connected) {
+      try {
+        const repos = await githubService.listRepositories();
+        setRepositories(repos);
+      } catch (err) {
+        setGithubError(err instanceof Error ? err.message : 'Failed to load repos.');
+      }
+    }
   });
 }, []);
 

@@ -6,14 +6,14 @@ compatibility_flags = ["nodejs_compat"]
 [vars]
 ENVIRONMENT = "production"
 DEFAULT_SYNC_BRANCH = "bridge-sync"
-ALLOWED_ORIGIN = "https://your-production-domain.example"
+ALLOWED_ORIGIN = "https://gpt-to-github.pages.dev"
 
 # Configure your real D1 database ID after running:
 #   npx wrangler d1 create chatgpt-code-to-cloud-db
 [[d1_databases]]
 binding = "DB"
 database_name = "chatgpt-code-to-cloud-db"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "ccc64f5a-531b-4f2b-87a6-2218c49a9b23"
 migrations_dir = "worker/migrations"
 
 [env.local]

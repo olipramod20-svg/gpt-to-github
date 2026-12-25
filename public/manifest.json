@@ -1,0 +1,18 @@
+{
+  "name": "ChatGPT Code-to-Cloud Bridge",
+  "short_name": "CBP Bridge",
+  "description": "Validate, preview, commit, and deploy ChatGPT code packages.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#0b1120",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

@@ -497,24 +497,43 @@ export function createWorkerApp(options: CreateWorkerAppOptions = {}) {
       return c.json({ error: 'OAUTH_STATE_INVALID', message: 'Invalid login state.' }, 400);
     }
 
-    const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
+   const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
       method: 'POST',
       headers: {
         Accept: 'application/json',
-        'Content-Type': 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': 'chatgpt-code-to-cloud',
       },
-      body: JSON.stringify({
-        client_id: c.env.GITHUB_CLIENT_ID,
-        client_secret: c.env.GITHUB_CLIENT_SECRET,
+      body: new URLSearchParams({
+        client_id: c.env.GITHUB_CLIENT_ID ?? '',
+        client_secret: (c.env.GITHUB_CLIENT_SECRET ?? '').trim(),
         code,
-        redirect_uri: c.env.GITHUB_CALLBACK_URL,
-      }),
+        redirect_uri: c.env.GITHUB_CALLBACK_URL ?? '',
+      }).toString(),
     });
-    const tokenData = (await tokenRes.json().catch(() => null)) as {
+    const rawText = await tokenRes.text();
+    let tokenData: {
       access_token?: string;
-    } | null;
+      error?: string;
+      error_description?: string;
+    } | null = null;
+    try {
+      tokenData = JSON.parse(rawText);
+    } catch {
+      tokenData = null;
+    }
     if (!tokenData?.access_token) {
-      return c.json({ error: 'OAUTH_EXCHANGE_FAILED', message: 'GitHub token exchange failed.' }, 401);
+      return c.json(
+        {
+          error: 'OAUTH_EXCHANGE_FAILED',
+          status: tokenRes.status,
+          githubError: tokenData?.error ?? 'non_json_response',
+          message:
+            tokenData?.error_description ??
+            'GitHub rejected the token exchange.',
+        },
+        401
+      );
     }
 
     const userRes = await fetch('https://api.github.com/user', {

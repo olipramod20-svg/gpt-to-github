@@ -463,7 +463,111 @@ export function createWorkerApp(options: CreateWorkerAppOptions = {}) {
     );
     return c.json({ ok: true, settings: updated });
   });
+// 12. Start GitHub App OAuth login
+  app.get('/api/auth/login', async (c) => {
+    const clientId = c.env?.GITHUB_CLIENT_ID;
+    const callbackUrl = c.env?.GITHUB_CALLBACK_URL;
+    if (!clientId || !callbackUrl) {
+      return c.json(
+        { error: 'CONFIG_MISSING', message: 'GitHub OAuth is not configured.' },
+        503
+      );
+    }
+    const state = generateOpaqueToken(16);
+    c.header(
+      'Set-Cookie',
+      `cbp_oauth_state=${state}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600`
+    );
+    const url = new URL('https://github.com/login/oauth/authorize');
+    url.searchParams.set('client_id', clientId);
+    url.searchParams.set('redirect_uri', callbackUrl);
+    url.searchParams.set('state', state);
+    return c.redirect(url.toString(), 302);
+  });
 
+  // 13. Finish GitHub App OAuth login & save persistent 30-day session in D1
+  app.get('/api/auth/callback', async (c) => {
+    const code = c.req.query('code');
+    const state = c.req.query('state');
+    const cookieHeader = c.req.header('cookie') ?? '';
+    const stateMatch = cookieHeader.match(/(?:^|;\s*)cbp_oauth_state=([^;]+)/);
+    const expectedState = stateMatch?.[1];
+
+    if (!code || !state || !expectedState || !constantTimeEqual(expectedState, state)) {
+      return c.json({ error: 'OAUTH_STATE_INVALID', message: 'Invalid login state.' }, 400);
+    }
+
+    const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        client_id: c.env.GITHUB_CLIENT_ID,
+        client_secret: c.env.GITHUB_CLIENT_SECRET,
+        code,
+        redirect_uri: c.env.GITHUB_CALLBACK_URL,
+      }),
+    });
+    const tokenData = (await tokenRes.json().catch(() => null)) as {
+      access_token?: string;
+    } | null;
+    if (!tokenData?.access_token) {
+      return c.json({ error: 'OAUTH_EXCHANGE_FAILED', message: 'GitHub token exchange failed.' }, 401);
+    }
+
+    const userRes = await fetch('https://api.github.com/user', {
+      headers: {
+        Authorization: `Bearer ${tokenData.access_token}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'chatgpt-code-to-cloud',
+      },
+    });
+    if (!userRes.ok) {
+      return c.json({ error: 'GITHUB_USER_FAILED', message: 'Could not read GitHub profile.' }, 502);
+    }
+    const ghUser = (await userRes.json()) as { id: number; login: string; name?: string | null };
+
+    const db = c.env.DB!;
+    const userId = `usr-${ghUser.id}`;
+    await db
+      .prepare(
+        `INSERT INTO users (id, github_user_id, login, display_name, updated_at)
+         VALUES (?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(github_user_id) DO UPDATE SET
+           login = excluded.login,
+           display_name = excluded.display_name,
+           updated_at = datetime('now')`
+      )
+      .bind(userId, String(ghUser.id), ghUser.login, ghUser.name ?? ghUser.login)
+      .run();
+
+    const sessionToken = generateOpaqueToken(32);
+    const tokenHash = await hashSessionToken(sessionToken);
+    const csrfToken = generateOpaqueToken(16);
+    const sessionId = `ses-${generateOpaqueToken(12)}`;
+    const maxAgeSeconds = 60 * 60 * 24 * 30; // 30 days
+    const expiresAt = new Date(Date.now() + maxAgeSeconds * 1000).toISOString();
+
+    await db
+      .prepare(
+        `INSERT INTO sessions (id, user_id, token_hash, csrf_token, expires_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .bind(sessionId, userId, tokenHash, csrfToken, expiresAt)
+      .run();
+
+    const appOrigin = (c.env.ALLOWED_ORIGIN ?? 'https://gpt-to-github.pages.dev')
+      .split(',')[0]
+      .trim();
+
+    c.header(
+      'Set-Cookie',
+      `cbp_session=${encodeURIComponent(sessionToken)}; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=${maxAgeSeconds}`
+    );
+    return c.redirect(`${appOrigin}/?connected=1`, 302);
+  });
   return app;
 }
 

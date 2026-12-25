@@ -1,0 +1,20 @@
+name = "chatgpt-code-to-cloud-api"
+main = "worker/src/index.ts"
+compatibility_date = "2024-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+ENVIRONMENT = "production"
+DEFAULT_SYNC_BRANCH = "bridge-sync"
+ALLOWED_ORIGIN = "https://your-production-domain.example"
+
+# Configure your real D1 database ID after running:
+#   npx wrangler d1 create chatgpt-code-to-cloud-db
+[[d1_databases]]
+binding = "DB"
+database_name = "chatgpt-code-to-cloud-db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "worker/migrations"
+
+[env.local]
+vars = { ENVIRONMENT = "local", DEFAULT_SYNC_BRANCH = "bridge-sync", ALLOWED_ORIGIN = "http://localhost:5173" }

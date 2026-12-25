@@ -1,0 +1,14 @@
+# Cloudflare Worker Local Secrets Template (DO NOT COMMIT REAL SECRETS)
+# Copy this file to `.dev.vars` for local `wrangler dev` usage.
+
+ENVIRONMENT=local
+ALLOWED_ORIGIN=http://localhost:5173
+SESSION_SECRET=replace-with-a-long-random-secret
+
+# GitHub App Server Secrets (optional until live GitHub integration is enabled)
+GITHUB_APP_ID=
+GITHUB_APP_PRIVATE_KEY=
+GITHUB_CLIENT_ID=
+GITHUB_CLIENT_SECRET=
+GITHUB_CALLBACK_URL=http://localhost:5173/api/github/auth/callback
+GITHUB_ALLOWED_REPOS=

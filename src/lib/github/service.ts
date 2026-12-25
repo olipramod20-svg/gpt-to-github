@@ -15,19 +15,16 @@ export interface GitHubClientService {
   pushApprovedChanges(request: GitHubCommitRequest): Promise<GitHubCommitResult>;
 }
 
-const API_BASE = '/api/github';
+const WORKER_ORIGIN = 'https://chatgpt-code-to-cloud-api.olipramod20.workers.dev';
+const API_BASE = `${WORKER_ORIGIN}/api/github`;
 
-/**
- * Browser-safe HTTP client that communicates strictly with same-origin backend proxy endpoints.
- * Never holds GitHub tokens, private keys, or client secrets, and never stores credentials in localStorage.
- */
 export function createHttpGitHubService(): GitHubClientService {
   return {
     async getAuthStatus(): Promise<GitHubAuthStatus> {
       try {
         const response = await fetch(`${API_BASE}/status`, {
           method: 'GET',
-          credentials: 'same-origin',
+          credentials: 'include',
           headers: { Accept: 'application/json' },
         });
         if (!response.ok) {
@@ -52,13 +49,13 @@ export function createHttpGitHubService(): GitHubClientService {
     },
 
     getConnectUrl(): string {
-      return `${API_BASE}/auth/start`;
+      return `${WORKER_ORIGIN}/api/auth/login`;
     },
 
     async disconnect(): Promise<void> {
-      const response = await fetch(`${API_BASE}/disconnect`, {
+      const response = await fetch(`${WORKER_ORIGIN}/api/auth/logout`, {
         method: 'POST',
-        credentials: 'same-origin',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
       });
       if (!response.ok) {
@@ -69,7 +66,7 @@ export function createHttpGitHubService(): GitHubClientService {
     async listRepositories(): Promise<GitHubRepository[]> {
       const response = await fetch(`${API_BASE}/repos`, {
         method: 'GET',
-        credentials: 'same-origin',
+        credentials: 'include',
         headers: { Accept: 'application/json' },
       });
       if (!response.ok) {
@@ -86,7 +83,7 @@ export function createHttpGitHubService(): GitHubClientService {
         `${API_BASE}/repos/${safeOwner}/${safeRepo}/branches`,
         {
           method: 'GET',
-          credentials: 'same-origin',
+          credentials: 'include',
           headers: { Accept: 'application/json' },
         }
       );
@@ -102,7 +99,7 @@ export function createHttpGitHubService(): GitHubClientService {
     ): Promise<GitHubCommitResult> {
       const response = await fetch(`${API_BASE}/commit`, {
         method: 'POST',
-        credentials: 'same-origin',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(request),
       });
